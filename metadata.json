@@ -1,0 +1,6 @@
+{
+  "name": "Cofre Digital",
+  "description": "Programa multiplataforma de cofre digital com criptografia híbrida pós-quântica (AES-256-GCM, ML-KEM-1024, ML-DSA-87 e Argon2id), recuperação por limiar e auditoria assinada.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
