@@ -8,8 +8,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { VaultManager } from '../Gerenciador/VaultManager';
-import { vaultApi } from '../Gerenciador/apiClient';
-import { downloadBackupFile, verifyPortableBackupBundle } from '../../Backup';
+import { verifyPortableBackupBundle } from '../../Backup';
 import type { UnlockedVaultSession } from '../Gerenciador/types';
 
 interface BackupViewProps {
@@ -80,12 +79,7 @@ export const BackupView: React.FC<BackupViewProps> = ({
   async function handleDownloadSnapshot(snapshotId: string) {
     setErrorMsg(null);
     try {
-      const { bundle } = await vaultApi.downloadSnapshot(
-        session.vaultId,
-        snapshotId,
-        session.sessionToken
-      );
-      downloadBackupFile(bundle, session.vaultName);
+      await VaultManager.downloadServerSnapshot(session, snapshotId);
     } catch (err) {
       setErrorMsg((err as Error).message);
     }

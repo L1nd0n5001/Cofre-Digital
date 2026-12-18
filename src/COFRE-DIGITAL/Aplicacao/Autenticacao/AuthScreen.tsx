@@ -15,9 +15,29 @@ import {
 } from 'lucide-react';
 import { VaultManager } from '../Gerenciador/VaultManager';
 import { vaultApi } from '../Gerenciador/apiClient';
-import type { UnlockedVaultSession, VaultPublicSummary } from '../Gerenciador/types';
+import type {
+  HostInstallationStorageInfo,
+  UnlockedVaultSession,
+  VaultPublicSummary,
+} from '../Gerenciador/types';
 import type { RecoveryShare } from '../../Chaves/Recuperacao';
 import { DEFAULT_ARGON2ID_PARAMS, type Argon2idParams } from '../../Criptografia/Argon2id';
+import { wipeDeviceClientTraces } from '../../Criptografia/QuantumShield';
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / 1024 ** idx).toFixed(idx === 0 ? 0 : idx >= 2 ? 2 : 1)} ${units[idx]}`;
+}
+
+function formatCountdownMs(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hrs = String(Math.floor(totalSec / 3600)).padStart(2, '0');
+  const mins = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+  const secs = String(totalSec % 60).padStart(2, '0');
+  return `${hrs}:${mins}:${secs}`;
+}
 
 interface AuthScreenProps {
   isDark: boolean;
@@ -34,6 +54,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 }) => {
   const [mode, setMode] = useState<AuthMode>('unlock');
   const [vaults, setVaults] = useState<VaultPublicSummary[]>([]);
+  const [storageStatus, setStorageStatus] = useState<HostInstallationStorageInfo | null>(null);
   const [loadingVaults, setLoadingVaults] = useState(true);
   const [selectedVaultId, setSelectedVaultId] = useState('');
 
@@ -67,17 +88,29 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   async function refreshVaults() {
     setLoadingVaults(true);
     try {
-      const res = await vaultApi.listVaults();
+      const [res, diskRes] = await Promise.all([
+        vaultApi.listVaults(),
+        vaultApi.getPublicStorageStatus().catch(() => null),
+      ]);
       setVaults(res.vaults);
-      if (res.vaults.length > 0 && !selectedVaultId) {
-        setSelectedVaultId(res.vaults[0].id);
+      if (diskRes) {
+        setStorageStatus(diskRes);
       }
-      if (res.vaults.length === 0 && mode === 'unlock') {
-        setMode('create');
+      if (res.vaults.length > 0) {
+        const stillExists = res.vaults.some((v) => v.id === selectedVaultId);
+        if (!selectedVaultId || !stillExists) {
+          setSelectedVaultId(res.vaults[0].id);
+        }
+      } else {
+        setSelectedVaultId('');
+        if (mode === 'unlock') {
+          setMode('create');
+        }
       }
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -89,6 +122,35 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   useEffect(() => {
     void refreshVaults();
   }, []);
+
+  useEffect(() => {
+    if (vaults.length === 0) return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [vaults.length]);
+
+  const selectedVault = vaults.find((v) => v.id === selectedVaultId) ?? null;
+  const selectedExpiresMs = selectedVault?.lockTimer?.expiresAt
+    ? Date.parse(selectedVault.lockTimer.expiresAt)
+    : null;
+  const selectedRemainingMs =
+    selectedExpiresMs !== null && !Number.isNaN(selectedExpiresMs)
+      ? Math.max(0, selectedExpiresMs - nowMs)
+      : null;
+
+  useEffect(() => {
+    if (selectedRemainingMs === 0 && selectedVault?.lockTimer?.isLocked) {
+      void (async () => {
+        await wipeDeviceClientTraces();
+        await refreshVaults();
+        setStatusMsg(
+          'Temporizador de 24h inativo expirado: arquivos e chaves apagados automaticamente sem rastros.'
+        );
+      })();
+    }
+  }, [selectedRemainingMs, selectedVault?.id, selectedVault?.lockTimer?.isLocked]);
 
   async function handleUnlock(e: React.FormEvent) {
     e.preventDefault();
@@ -112,7 +174,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setUnlockPassword('');
       onUnlocked(session, `Cofre desbloqueado via Argon2id em ${kdfDurationMs} ms.`);
     } catch (err) {
-      setErrorMsg((err as Error).message);
+      const apiErr = err as Error & {
+        status?: number;
+        destroyedByDefense?: boolean;
+        retryAfterSec?: number;
+      };
+      if (apiErr.destroyedByDefense || apiErr.status === 410) {
+        setUnlockPassword('');
+        await wipeDeviceClientTraces();
+        await refreshVaults();
+      } else {
+        await refreshVaults();
+      }
+      if (apiErr.status === 429 && apiErr.retryAfterSec) {
+        setErrorMsg(
+          `Bloqueio temporário de segurança ativo. Aguarde ${apiErr.retryAfterSec} segundo(s) antes de tentar novamente.`
+        );
+      } else {
+        setErrorMsg(apiErr.message);
+      }
     } finally {
       setBusy(false);
     }
@@ -532,6 +612,53 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 )}
               </div>
 
+              {selectedVault?.lockTimer && (
+                <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-medium text-slate-700 dark:text-slate-300">
+                      Temporizador Bloqueado ({selectedVault.lockTimer.inactivityHoursLimit}h inativo)
+                    </span>
+                    <span className="font-mono text-base font-semibold tabular-nums text-amber-700 dark:text-amber-400">
+                      {selectedRemainingMs !== null
+                        ? formatCountdownMs(selectedRemainingMs)
+                        : 'Desativado'}
+                    </span>
+                  </div>
+                  {selectedRemainingMs !== null &&
+                    selectedVault.lockTimer.inactivityHoursLimit > 0 && (
+                      <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full bg-amber-600 dark:bg-amber-500 transition-all duration-500"
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.max(
+                                0,
+                                (selectedRemainingMs /
+                                  (selectedVault.lockTimer.inactivityHoursLimit * 3600 * 1000)) *
+                                  100
+                              )
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    )}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono">
+                    <span>
+                      Erros de senha: {selectedVault.lockTimer.failedAttempts} /{' '}
+                      {selectedVault.lockTimer.maxFailedAttempts}
+                    </span>
+                    <span>
+                      Anti-invasão:{' '}
+                      {selectedVault.lockTimer.autoDestroyOnIntrusion ? 'Ativo' : 'Inativo'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Ao zerar o temporizador de {selectedVault.lockTimer.inactivityHoursLimit}h, errar a senha {selectedVault.lockTimer.maxFailedAttempts} vezes ou tentar invadir/quebrar, tudo é deletado sem rastros.
+                  </p>
+                </div>
+              )}
+
               <div className="space-y-2">
                 <label
                   htmlFor="unlock-password"
@@ -811,7 +938,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         {v.name}
                       </div>
                       <div className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                        {v.fileCount} arq · v{v.keyVersion} · KEM {v.kemPublicKeyFingerprint.slice(0, 14)}
+                        {v.fileCount} arq · v{v.keyVersion}
+                        {typeof v.diskUsedBytes === 'number'
+                          ? ` · ${formatBytes(v.diskUsedBytes)}`
+                          : ''}
+                        {v.lockTimer?.expiresAt
+                          ? ` · ${formatCountdownMs(
+                              Math.max(0, Date.parse(v.lockTimer.expiresAt) - nowMs)
+                            )}`
+                          : ''}
                       </div>
                     </div>
                     <KeyRound className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
@@ -820,6 +955,45 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
             )}
           </div>
+
+          {storageStatus && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Disco de Instalação e Pasta Cifrada
+                </h2>
+                <span className="text-xs font-mono text-emerald-700 dark:text-emerald-400">
+                  {storageStatus.mediaKind}
+                </span>
+              </div>
+              <dl className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+                <div className="py-2 flex items-center justify-between gap-4">
+                  <dt className="text-slate-600 dark:text-slate-400">Capacidade Total</dt>
+                  <dd className="font-mono text-slate-900 dark:text-slate-100">
+                    {formatBytes(storageStatus.totalBytes)}
+                  </dd>
+                </div>
+                <div className="py-2 flex items-center justify-between gap-4">
+                  <dt className="text-slate-600 dark:text-slate-400">Livre para os Cofres</dt>
+                  <dd className="font-mono text-emerald-700 dark:text-emerald-400">
+                    {formatBytes(storageStatus.availableBytes)}
+                  </dd>
+                </div>
+                <div className="py-2 flex items-center justify-between gap-4">
+                  <dt className="text-slate-600 dark:text-slate-400">Pasta Criptografada</dt>
+                  <dd className="font-mono text-slate-900 dark:text-slate-100">
+                    {formatBytes(storageStatus.vaultDataTotalBytes)} ({storageStatus.filesystemType})
+                  </dd>
+                </div>
+                <div className="py-2 flex items-center justify-between gap-4">
+                  <dt className="text-slate-600 dark:text-slate-400">Isolamento em Disco</dt>
+                  <dd className="font-mono text-slate-700 dark:text-slate-300 text-right">
+                    Nomes opacos + .qbin/.qenv PQ
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          )}
 
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">

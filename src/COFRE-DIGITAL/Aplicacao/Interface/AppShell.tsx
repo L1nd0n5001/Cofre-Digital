@@ -3,12 +3,14 @@ import {
   Archive,
   Cpu,
   FileLock2,
+  Flame,
   FolderTree,
   KeyRound,
   Lock,
   Menu,
   Moon,
   ScrollText,
+  ShieldCheck,
   Sun,
   X,
 } from 'lucide-react';
@@ -19,6 +21,9 @@ interface AppShellProps {
   activeTab: VaultTab;
   onSelectTab: (tab: VaultTab) => void;
   onLockVault: () => void;
+  autoLockMinutes: number;
+  remainingLockSeconds: number;
+  onChangeAutoLockMinutes: (mins: number) => void;
   isDark: boolean;
   onToggleTheme: () => void;
   children: React.ReactNode;
@@ -37,6 +42,12 @@ const NAV_ITEMS: Array<{
     icon: FileLock2,
   },
   {
+    id: 'antimalware',
+    label: 'Escudo Anti-Malware',
+    modulePath: 'Seguranca',
+    icon: ShieldCheck,
+  },
+  {
     id: 'chaves',
     label: 'Chaves e Recuperação',
     modulePath: 'Chaves',
@@ -47,6 +58,12 @@ const NAV_ITEMS: Array<{
     label: 'Motor Criptográfico',
     modulePath: 'Criptografia',
     icon: Cpu,
+  },
+  {
+    id: 'zerotrace',
+    label: 'Quantum Zero Trace',
+    modulePath: 'ZeroTrace',
+    icon: Flame,
   },
   {
     id: 'backup',
@@ -73,6 +90,9 @@ export const AppShell: React.FC<AppShellProps> = ({
   activeTab,
   onSelectTab,
   onLockVault,
+  autoLockMinutes,
+  remainingLockSeconds,
+  onChangeAutoLockMinutes,
   isDark,
   onToggleTheme,
   children,
@@ -80,6 +100,8 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const currentNav = NAV_ITEMS.find((n) => n.id === activeTab) ?? NAV_ITEMS[0];
+  const mins = String(Math.floor(remainingLockSeconds / 60)).padStart(2, '0');
+  const secs = String(remainingLockSeconds % 60).padStart(2, '0');
 
   const sidebarContent = (
     <div className="flex flex-col h-full justify-between p-4">
@@ -123,6 +145,30 @@ export const AppShell: React.FC<AppShellProps> = ({
       </div>
 
       <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+        <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-1.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-slate-500 dark:text-slate-400">Bloqueio Auto</span>
+            <span className="font-mono text-slate-900 dark:text-slate-100 tabular-nums">
+              {autoLockMinutes > 0 ? `${mins}:${secs}` : 'Desligado'}
+            </span>
+          </div>
+          <select
+            aria-label="Tempo de bloqueio automático"
+            value={autoLockMinutes}
+            onChange={(e) => onChangeAutoLockMinutes(Number(e.target.value))}
+            className="w-full h-8 px-2 text-xs rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200"
+          >
+            <option value={1}>Inatividade: 1 min</option>
+            <option value={5}>Inatividade: 5 min</option>
+            <option value={15}>Inatividade: 15 min</option>
+            <option value={0}>Inatividade: Desativado</option>
+          </select>
+          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+            Pós-bloqueio: apaga em {session.envelope.defensePolicy?.lockedInactivityHoursLimit ?? 24}h ·{' '}
+            {session.envelope.defensePolicy?.maxFailedAttempts ?? 3} erros
+          </div>
+        </div>
+
         <button
           type="button"
           onClick={onToggleTheme}

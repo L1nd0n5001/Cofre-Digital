@@ -15,6 +15,9 @@ const ACTION_LABELS: Record<AuditEntry['action'], string> = {
   COFRE_CRIADO: 'Cofre Criado',
   SESSAO_DESBLOQUEADA: 'Sessão Desbloqueada',
   TENTATIVA_SENHA_INVALIDA: 'Senha Incorreta',
+  DEFESA_HIDRA_ATIVADA: 'Hidra +2 Camadas PQC',
+  POLITICA_DEFESA_ATUALIZADA: 'Política de Defesa',
+  SENHA_COACAO_CONFIGURADA: 'Senha de Coação',
   ARQUIVO_CIFRADO: 'Arquivo Cifrado',
   ARQUIVO_DECIFRADO: 'Arquivo Decifrado',
   ARQUIVO_REMOVIDO: 'Arquivo Removido',
@@ -24,6 +27,9 @@ const ACTION_LABELS: Record<AuditEntry['action'], string> = {
   BACKUP_EXPORTADO: 'Backup Exportado',
   BACKUP_RESTAURADO: 'Backup Restaurado',
   SESSAO_BLOQUEADA: 'Sessão Bloqueada',
+  AMEACA_MALWARE_BLOQUEADA: 'Malware Bloqueado',
+  VARREDURA_SEGURANCA: 'Varredura Anti-Malware',
+  ALERTA_EXFILTRACAO: 'Alerta Anti-Exfiltração',
 };
 
 export const AuditView: React.FC<AuditViewProps> = ({ session }) => {
@@ -44,11 +50,18 @@ export const AuditView: React.FC<AuditViewProps> = ({ session }) => {
           'COFRE_CRIADO',
           'SESSAO_DESBLOQUEADA',
           'TENTATIVA_SENHA_INVALIDA',
+          'DEFESA_HIDRA_ATIVADA',
+          'POLITICA_DEFESA_ATUALIZADA',
+          'SENHA_COACAO_CONFIGURADA',
           'CHAVES_ROTACIONADAS',
           'RECUPERACAO_GERADA',
           'COFRE_RECUPERADO',
           'BACKUP_EXPORTADO',
           'BACKUP_RESTAURADO',
+          'SESSAO_BLOQUEADA',
+          'AMEACA_MALWARE_BLOQUEADA',
+          'VARREDURA_SEGURANCA',
+          'ALERTA_EXFILTRACAO',
         ].includes(e.action)
       );
     }

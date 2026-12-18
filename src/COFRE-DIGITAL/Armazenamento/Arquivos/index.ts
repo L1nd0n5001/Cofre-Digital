@@ -9,6 +9,11 @@ import {
   ML_KEM_1024_SPECS,
 } from '../../Criptografia/ML-KEM-1024';
 import { signMlDsa87, verifyMlDsa87 } from '../../Criptografia/ML-DSA-87';
+import {
+  padPlaintextBlock4K,
+  peelReactiveOnionLayers,
+  unpadPlaintextBlock4K,
+} from '../../Criptografia/QuantumShield';
 import { sha256Hex, zeroize } from '../../Criptografia/utils';
 import type {
   EncryptedFilePayload,
@@ -33,6 +38,7 @@ export interface DecryptedFileResult {
   sha256Hex: string;
   integrityValid: boolean;
   signatureValid: boolean;
+  peeledReactiveLayers: number;
 }
 
 function buildFileSignatureMessage(
@@ -57,13 +63,15 @@ export async function sealFileHybridPqc(input: SealFileInput): Promise<{
 }> {
   const now = new Date().toISOString();
   const contentSha256 = await sha256Hex(input.plaintext);
+  const paddedPlaintext = padPlaintextBlock4K(input.plaintext);
   const dek = generateAes256Key();
 
   const ciphertextEnvelope = await encryptAes256Gcm(
-    input.plaintext,
+    paddedPlaintext,
     dek,
     `COFRE-FILE:${input.vaultId}:${input.fileId}:v${input.keyVersion}`
   );
+  zeroize(paddedPlaintext);
 
   const { cipherTextB64: encapsulatedKeyB64, sharedSecret } = encapsulateMlKem1024(
     input.kemPublicKey
@@ -94,6 +102,8 @@ export async function sealFileHybridPqc(input: SealFileInput): Promise<{
     encapsulatedKeyB64,
     wrappedDek,
     ciphertextEnvelope,
+    onionLayers: [],
+    paddedFormat: 'COFRE-PAD-4K-v1',
     signatureB64,
     sha256Hex: contentSha256,
     createdAt: now,
@@ -118,27 +128,43 @@ export async function sealFileHybridPqc(input: SealFileInput): Promise<{
 }
 
 /**
- * Decifra um arquivo protegido por ML-KEM-1024 + AES-256-GCM e valida assinatura ML-DSA-87 + SHA-256.
+ * Decifra um arquivo protegido por ML-KEM-1024 + AES-256-GCM (descascando camadas reativas se houver)
+ * e valida assinatura ML-DSA-87 + SHA-256.
  */
 export async function openFileHybridPqc(
   payload: EncryptedFilePayload,
   kemSecretKey: Uint8Array,
   dsaPublicKey: Uint8Array
 ): Promise<DecryptedFileResult> {
+  const peeledReactiveLayers = payload.onionLayers?.length ?? 0;
+  const innerCipherEnvelope = await peelReactiveOnionLayers(
+    payload.ciphertextEnvelope,
+    payload.onionLayers,
+    kemSecretKey
+  );
+
   const sigMsg = buildFileSignatureMessage(
     payload.fileId,
     payload.sha256Hex,
-    payload.ciphertextEnvelope.ivB64,
+    innerCipherEnvelope.ivB64,
     payload.encapsulatedKeyB64
   );
   const signatureValid = verifyMlDsa87(payload.signatureB64, sigMsg, dsaPublicKey);
 
   const sharedSecret = decapsulateMlKem1024(payload.encapsulatedKeyB64, kemSecretKey);
   const dek = await decryptAes256Gcm(payload.wrappedDek, sharedSecret);
-  const plaintext = await decryptAes256Gcm(payload.ciphertextEnvelope, dek);
+  const rawDecrypted = await decryptAes256Gcm(innerCipherEnvelope, dek);
 
   zeroize(sharedSecret);
   zeroize(dek);
+
+  const plaintext =
+    payload.paddedFormat === 'COFRE-PAD-4K-v1'
+      ? unpadPlaintextBlock4K(rawDecrypted)
+      : rawDecrypted;
+  if (payload.paddedFormat === 'COFRE-PAD-4K-v1') {
+    zeroize(rawDecrypted);
+  }
 
   const actualSha256 = await sha256Hex(plaintext);
   const integrityValid = actualSha256 === payload.sha256Hex;
@@ -148,6 +174,7 @@ export async function openFileHybridPqc(
     sha256Hex: actualSha256,
     integrityValid,
     signatureValid,
+    peeledReactiveLayers,
   };
 }
 
@@ -161,6 +188,12 @@ export async function rewrapFileDekForRotation(
   newDsaSecretKey: Uint8Array,
   newKeyVersion: number
 ): Promise<EncryptedFilePayload> {
+  const innerCipherEnvelope = await peelReactiveOnionLayers(
+    payload.ciphertextEnvelope,
+    payload.onionLayers,
+    oldKemSecretKey
+  );
+
   const oldShared = decapsulateMlKem1024(payload.encapsulatedKeyB64, oldKemSecretKey);
   const dek = await decryptAes256Gcm(payload.wrappedDek, oldShared);
   zeroize(oldShared);
@@ -178,7 +211,7 @@ export async function rewrapFileDekForRotation(
   const sigMsg = buildFileSignatureMessage(
     payload.fileId,
     payload.sha256Hex,
-    payload.ciphertextEnvelope.ivB64,
+    innerCipherEnvelope.ivB64,
     encapsulatedKeyB64
   );
   const signatureB64 = signMlDsa87(sigMsg, newDsaSecretKey);
@@ -188,6 +221,8 @@ export async function rewrapFileDekForRotation(
     keyVersion: newKeyVersion,
     encapsulatedKeyB64,
     wrappedDek,
+    ciphertextEnvelope: innerCipherEnvelope,
+    onionLayers: [],
     signatureB64,
   };
 }

@@ -94,6 +94,17 @@ const MODULES: ModuleSpec[] = [
     ],
   },
   {
+    id: 'cripto-quantumshield',
+    path: 'COFRE-DIGITAL/Criptografia/QuantumShield',
+    title: 'QuantumShield (Hidra + Autodestruição)',
+    summary: 'Cifragem ponta a ponta por componente, +2 camadas PQC por tentativa de quebra e limpeza sem rastros.',
+    targetTab: 'zerotrace',
+    details: [
+      'Aplica +2 envelopes ML-KEM-1024 + AES-256-GCM empilhados a cada senha incorreta ou tentativa de intrusão.',
+      'Executa autodestruição por limite de falhas ou inatividade e remove vestígios locais e em disco.',
+    ],
+  },
+  {
     id: 'chaves-gerenciador',
     path: 'COFRE-DIGITAL/Chaves/Gerenciador',
     title: 'Gerenciador de Chaveiro',
@@ -146,6 +157,28 @@ const MODULES: ModuleSpec[] = [
     details: [
       'Pacote único autossuficiente com digest SHA-256 e assinatura ML-DSA-87 verificada no servidor.',
       'Permite migrar cofres completos entre ambientes distintos sem expor plaintext.',
+    ],
+  },
+  {
+    id: 'zerotrace',
+    path: 'COFRE-DIGITAL/ZeroTrace',
+    title: 'Quantum Zero Trace (NIST SP 800-88 Rev. 2)',
+    summary: 'Sanitização, exclusão criptográfica individual, destruição de chaves e inspeção de dispositivos NVMe/ATA.',
+    targetTab: 'zerotrace',
+    details: [
+      'Executa Cryptographic Erase por DEK individual ou destruição total do chaveiro com journal contra interrupções.',
+      'Detecta dispositivos do host e emite relatórios verificáveis sem afirmar sanitização física sem evidência.',
+    ],
+  },
+  {
+    id: 'seguranca-antimalware',
+    path: 'COFRE-DIGITAL/Seguranca',
+    title: 'Escudo Anti-Malware e Anti-Ransomware',
+    summary: 'Varredura pré-cifragem, quarentena automática, iscas canário em disco e guarda anti-exfiltração.',
+    targetTab: 'antimalware',
+    details: [
+      'Bloqueia vírus, executáveis disfarçados por magic-bytes, macros VBA, scripts maliciosos e padrões de ransomware antes da cifragem.',
+      'Monitora iscas canário .qbin e hashes SHA-256 em disco contra corrupção externa e revoga sessões em leitura anômala em massa.',
     ],
   },
   {

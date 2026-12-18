@@ -27,6 +27,19 @@ export function generateMlDsa87KeyPair(): MlDsa87KeyPair {
   };
 }
 
+export function generateMlDsa87KeyPairFromSeed(seed: Uint8Array): MlDsa87KeyPair {
+  if (seed.byteLength !== 32) {
+    throw new Error(`Semente ML-DSA-87 inválida: esperado 32 bytes, recebido ${seed.byteLength}.`);
+  }
+  const { publicKey, secretKey } = ml_dsa87.keygen(seed);
+  return {
+    algorithm: 'ML-DSA-87',
+    standard: 'NIST FIPS 204',
+    publicKey,
+    secretKey,
+  };
+}
+
 export function signMlDsa87(message: Uint8Array | string, secretKey: Uint8Array): string {
   const msgBytes = typeof message === 'string' ? new TextEncoder().encode(message) : message;
   const sig = ml_dsa87.sign(msgBytes, secretKey);

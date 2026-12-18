@@ -1,9 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Download,
   Eye,
   FilePlus2,
   FileText,
+  FolderLock,
+  HardDrive,
   Lock,
   Search,
   ShieldAlert,
@@ -13,12 +15,20 @@ import {
   X,
 } from 'lucide-react';
 import { VaultManager } from '../Gerenciador/VaultManager';
+import { vaultApi } from '../Gerenciador/apiClient';
 import type {
   EncryptedFilePayload,
+  HostInstallationStorageInfo,
   StoredFileMetadata,
   UnlockedVaultSession,
 } from '../Gerenciador/types';
 import type { DecryptedFileResult } from '../../Armazenamento/Arquivos';
+import { CHUNK_THRESHOLD_BYTES } from '../../Armazenamento/Arquivos/chunked';
+import {
+  isSafePreviewImageMime,
+  sanitizeDownloadFileName,
+  type MalwareScanReport,
+} from '../../Seguranca/MalwareShield';
 
 interface VaultExplorerViewProps {
   session: UnlockedVaultSession;
@@ -26,9 +36,10 @@ interface VaultExplorerViewProps {
 }
 
 function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / 1024 ** idx).toFixed(idx === 0 ? 0 : idx >= 2 ? 2 : 1)} ${units[idx]}`;
 }
 
 function formatDatePt(iso: string): string {
@@ -71,6 +82,21 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
 
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [quarantineReport, setQuarantineReport] = useState<MalwareScanReport | null>(null);
+  const [storageInfo, setStorageInfo] = useState<HostInstallationStorageInfo | null>(null);
+
+  async function refreshStorageStatus() {
+    try {
+      const info = await vaultApi.getVaultStorageStatus(session.vaultId, session.sessionToken);
+      setStorageInfo(info);
+    } catch {
+      // mantém estado anterior caso consulta falhe momentaneamente
+    }
+  }
+
+  useEffect(() => {
+    void refreshStorageStatus();
+  }, [session.vaultId, session.metadata.files.length, session.envelope.snapshots.length]);
 
   const filteredFiles = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -93,21 +119,46 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
   async function handleFileUpload(fileList: FileList | null) {
     if (!fileList || fileList.length === 0) return;
     setErrorMsg(null);
+    setQuarantineReport(null);
     let current = session;
 
     try {
       for (const file of Array.from(fileList)) {
-        setBusyMessage(`Cifrando "${file.name}" com AES-256-GCM + ML-KEM-1024...`);
-        const buffer = await file.arrayBuffer();
-        current = await VaultManager.sealAndStoreFile(current, {
-          name: file.name,
-          mimeType: file.type || 'application/octet-stream',
-          plaintext: new Uint8Array(buffer),
-        });
+        if (file.size > CHUNK_THRESHOLD_BYTES) {
+          setBusyMessage(`Cifrando "${file.name}" em blocos pós-quânticos (1 MiB)...`);
+          current = await VaultManager.sealAndStoreLargeFile(current, {
+            name: file.name,
+            mimeType: file.type || 'application/octet-stream',
+            blob: file,
+            onProgress: (done, total) => {
+              setBusyMessage(`Cifrando "${file.name}" — bloco ${done}/${total} (AES-256-GCM + ML-KEM-1024)...`);
+            },
+          });
+        } else {
+          setBusyMessage(`Analisando "${file.name}" no Escudo Anti-Malware e cifrando com AES-256-GCM + ML-KEM-1024...`);
+          const buffer = await file.arrayBuffer();
+          current = await VaultManager.sealAndStoreFile(current, {
+            name: file.name,
+            mimeType: file.type || 'application/octet-stream',
+            plaintext: new Uint8Array(buffer),
+          });
+        }
       }
       onSessionChange(current);
     } catch (err) {
-      setErrorMsg((err as Error).message);
+      const typed = err as Error & {
+        malwareReport?: MalwareScanReport;
+        updatedSession?: UnlockedVaultSession;
+      };
+      if (typed.updatedSession) {
+        onSessionChange(typed.updatedSession);
+      } else if (current !== session) {
+        onSessionChange(current);
+      }
+      if (typed.malwareReport) {
+        setQuarantineReport(typed.malwareReport);
+      }
+      setErrorMsg(typed.message);
     } finally {
       setBusyMessage(null);
     }
@@ -116,6 +167,7 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
   async function handleSaveNote(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg(null);
+    setQuarantineReport(null);
     if (!noteTitle.trim() || !noteContent) {
       setErrorMsg('Informe título e conteúdo para a nota segura.');
       return;
@@ -124,7 +176,7 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
       ? noteTitle.trim()
       : `${noteTitle.trim()}.txt`;
 
-    setBusyMessage(`Cifrando nota "${cleanName}"...`);
+    setBusyMessage(`Analisando e cifrando nota "${cleanName}"...`);
     try {
       const updated = await VaultManager.sealAndStoreFile(session, {
         name: cleanName,
@@ -137,7 +189,17 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
       setNoteContent('');
       setNoteModalOpen(false);
     } catch (err) {
-      setErrorMsg((err as Error).message);
+      const typed = err as Error & {
+        malwareReport?: MalwareScanReport;
+        updatedSession?: UnlockedVaultSession;
+      };
+      if (typed.updatedSession) {
+        onSessionChange(typed.updatedSession);
+      }
+      if (typed.malwareReport) {
+        setQuarantineReport(typed.malwareReport);
+      }
+      setErrorMsg(typed.message);
     } finally {
       setBusyMessage(null);
     }
@@ -149,6 +211,27 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
     try {
       if (inspected?.imageUrl) {
         URL.revokeObjectURL(inspected.imageUrl);
+      }
+
+      if (meta.chunked) {
+        const { blob, integrityValid, signatureValid, updatedSession } =
+          await VaultManager.decryptLargeFile(session, meta, (done, total) => {
+            setBusyMessage(`Decifrando "${meta.name}" — bloco ${done}/${total}...`);
+          });
+        onSessionChange(updatedSession);
+        if (!integrityValid || !signatureValid) {
+          setErrorMsg('Alerta de integridade: assinatura ML-DSA-87 ou checksum SHA-256 do arquivo em blocos divergiu.');
+          return;
+        }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = sanitizeDownloadFileName(meta.name);
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        return;
       }
 
       const { result, payload, updatedSession } = await VaultManager.decryptAndAuditFile(
@@ -163,13 +246,16 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
       if (
         meta.mimeType.startsWith('text/') ||
         meta.mimeType.includes('json') ||
+        meta.mimeType.includes('svg') ||
+        meta.mimeType.includes('xml') ||
+        meta.name.endsWith('.svg') ||
         meta.name.endsWith('.md') ||
         meta.name.endsWith('.txt') ||
         meta.name.endsWith('.env') ||
         meta.name.endsWith('.pem')
       ) {
         textPreview = new TextDecoder().decode(result.plaintext);
-      } else if (meta.mimeType.startsWith('image/')) {
+      } else if (isSafePreviewImageMime(meta.mimeType)) {
         const blobCopy = new Uint8Array(result.plaintext.byteLength);
         blobCopy.set(result.plaintext);
         imageUrl = URL.createObjectURL(new Blob([blobCopy.buffer], { type: meta.mimeType }));
@@ -190,7 +276,7 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = meta.name;
+    a.download = sanitizeDownloadFileName(meta.name);
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -284,7 +370,71 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
           </button>
         </div>
       </div>
+      {/* Capacidade Real do Disco/SSD/NVMe de Instalação + Pasta Criptografada */}
+      {storageInfo && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <HardDrive className="w-5 h-5 text-blue-700 dark:text-blue-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Unidade de Instalação: {storageInfo.mediaKind} · {storageInfo.deviceModel}
+                </div>
+                <div className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                  Ponto de montagem {storageInfo.mountPoint} ({storageInfo.filesystemType}) · Cota livre total do volume:{' '}
+                  {formatBytes(storageInfo.availableBytes)} de {formatBytes(storageInfo.totalBytes)}
+                </div>
+              </div>
+            </div>
 
+            <div className="flex items-center gap-2 text-xs font-mono text-slate-700 dark:text-slate-300 shrink-0">
+              <FolderLock className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span>{storageInfo.vaultRelativeDir ?? 'vault_data'}</span>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="w-full h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden flex">
+              <div
+                className="h-full bg-slate-400 dark:bg-slate-600"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    storageInfo.totalBytes > 0
+                      ? ((storageInfo.systemUsedBytes - storageInfo.vaultDataTotalBytes) /
+                          storageInfo.totalBytes) *
+                        100
+                      : 0
+                  )}%`,
+                }}
+              />
+              <div
+                className="h-full bg-blue-600 dark:bg-blue-500"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    storageInfo.totalBytes > 0
+                      ? Math.max(
+                          storageInfo.vaultDataTotalBytes > 0 ? 0.8 : 0,
+                          (storageInfo.vaultDataTotalBytes / storageInfo.totalBytes) * 100
+                        )
+                      : 0
+                  )}%`,
+                }}
+              />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
+              <span className="font-mono">
+                Pasta do cofre em disco: <strong className="text-slate-900 dark:text-slate-100">{formatBytes(storageInfo.currentVaultBytes)}</strong>{' '}
+                (arquivos .qbin: {formatBytes(storageInfo.encryptedFilesBytes)} · snapshots: {formatBytes(storageInfo.encryptedSnapshotsBytes)})
+              </span>
+              <span className="font-mono text-emerald-700 dark:text-emerald-400">
+                {storageInfo.folderEncryptionMode}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
       {busyMessage && (
         <div className="p-3.5 rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50 dark:bg-blue-950/40 text-sm text-blue-800 dark:text-blue-200">
           {busyMessage}
@@ -294,6 +444,38 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
       {errorMsg && (
         <div className="p-3.5 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-sm text-red-700 dark:text-red-300">
           {errorMsg}
+        </div>
+      )}
+
+      {quarantineReport && (
+        <div className="p-4 rounded-xl border border-red-300 dark:border-red-800 bg-red-50/90 dark:bg-red-950/50 space-y-3">
+          <div className="flex items-start justify-between gap-4">
+            <div className="flex items-start gap-2.5">
+              <ShieldAlert className="w-5 h-5 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+              <div>
+                <h3 className="text-sm font-semibold text-red-900 dark:text-red-200">
+                  Quarentena Anti-Malware: "{quarantineReport.fileName}" bloqueado antes da cifragem
+                </h3>
+                <p className="text-xs font-mono text-red-700 dark:text-red-300 mt-0.5">
+                  Assinatura detectada: {quarantineReport.detectedMagic} · Entropia: {quarantineReport.entropyBitsPerByte} bits/B · SHA-256: {quarantineReport.sha256Hex.slice(0, 16)}…
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setQuarantineReport(null)}
+              className="text-xs font-medium text-red-700 dark:text-red-300 underline cursor-pointer shrink-0"
+            >
+              Dispensar
+            </button>
+          </div>
+          <ul className="space-y-1.5 text-xs text-red-800 dark:text-red-200">
+            {quarantineReport.findings.map((f, idx) => (
+              <li key={`${f.ruleId}-${idx}`} className="font-mono bg-white/70 dark:bg-slate-900/70 px-3 py-1.5 rounded-md border border-red-200 dark:border-red-900/50">
+                [{f.ruleId}] {f.title} — {f.detail}
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 
@@ -397,6 +579,7 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
                     </td>
                     <td className="py-2.5 px-4 text-xs text-slate-600 dark:text-slate-400 whitespace-nowrap">
                       {CATEGORY_LABELS[file.category]} · Chave v{file.keyVersion}
+                      {file.chunked && file.chunkCount ? ` · ${file.chunkCount} blocos` : ''}
                     </td>
                     <td className="py-2.5 px-4 font-mono text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
                       {file.sha256Hex.slice(0, 16)}…
@@ -440,7 +623,7 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1">
-              <div className="flex items-center gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-3 text-xs">
                 {inspected.result.integrityValid && inspected.result.signatureValid ? (
                   <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-400">
                     <ShieldCheck className="w-4 h-4" />
@@ -450,6 +633,11 @@ export const VaultExplorerView: React.FC<VaultExplorerViewProps> = ({
                   <span className="inline-flex items-center gap-1.5 font-medium text-red-700 dark:text-red-400">
                     <ShieldAlert className="w-4 h-4" />
                     Alerta de Verificação Criptográfica
+                  </span>
+                )}
+                {inspected.result.peeledReactiveLayers > 0 && (
+                  <span className="font-mono text-amber-700 dark:text-amber-400">
+                    · {inspected.result.peeledReactiveLayers} camada(s) Hidra PQC descascada(s)
                   </span>
                 )}
               </div>
